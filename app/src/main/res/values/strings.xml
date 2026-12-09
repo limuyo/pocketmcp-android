@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PocketMCP</string>
+    <string name="accessibility_service_label">PocketMCP 无障碍控制</string>
+    <string name="accessibility_service_description">为 PocketMCP 第 3 档完全访问提供免 Root 控件树读取、点击、文字输入与手势自动化能力。</string>
+</resources>

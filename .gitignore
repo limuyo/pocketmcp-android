@@ -1,0 +1,26 @@
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+dist/
+captures/
+.cxx/
+.externalNativeBuild/
+
+# Local config & signing credentials
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.keystore
+*.jks
+
+# Prebuilt native binary fetched by CI
+app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+
+# IDE & OS metadata
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
