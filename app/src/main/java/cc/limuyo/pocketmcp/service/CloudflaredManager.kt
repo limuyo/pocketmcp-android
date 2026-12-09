@@ -29,6 +29,14 @@ class CloudflaredManager(
         private const val FAST_RECONNECT_DEBOUNCE_MS = 1_500L
         private const val GRACEFUL_SHUTDOWN_WAIT_MS = 2_000L
         private val CONN_INDEX_REGEX = Regex("""connIndex=(\d+)""")
+        private val TOKEN_EXTRACT_REGEX = Regex("""eyJ[A-Za-z0-9_-]{20,}=*""")
+
+        internal fun normalizeToken(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            val match = TOKEN_EXTRACT_REGEX.find(trimmed)
+            return match?.value ?: trimmed.replace(Regex("""\s+"""), "")
+        }
     }
 
     private val running = AtomicBoolean(false)
@@ -50,8 +58,8 @@ class CloudflaredManager(
     fun getHaConnections(): Int = haConnections.get()
 
     fun start(token: String) {
-        val trimmed = token.trim()
-        if (trimmed.isEmpty()) {
+        val normalized = normalizeToken(token)
+        if (normalized.isEmpty()) {
             onLog("[Tunnel] 未配置 Cloudflare Tunnel Token，跳过公网隧道启动")
             updateStatus(false, 0)
             return
@@ -73,7 +81,7 @@ class CloudflaredManager(
         }
 
         val thread = Thread({
-            superviseLoop(binary, trimmed)
+            superviseLoop(binary, normalized)
         }, "PocketMCP-Cloudflared")
         thread.isDaemon = true
         workerThread.set(thread)
@@ -134,11 +142,11 @@ class CloudflaredManager(
                     "tunnel",
                     "--no-autoupdate",
                     "--loglevel", "info",
-                    "run",
                     "--protocol", "http2",
                     "--edge-ip-version", "4",
                     "--ha-connections", TARGET_HA_CONNECTIONS.toString(),
                     "--grace-period", "5s",
+                    "run",
                     "--token", token,
                 )
 
