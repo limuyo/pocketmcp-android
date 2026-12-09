@@ -1835,8 +1835,8 @@ class ToolExecutor(
         )
 
         private val DESTRUCTIVE_CMD_PATTERNS = listOf(
-            Regex("""\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|\*|/system|/data|/sdcard)\b"""),
-            Regex("""\brm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(/|\*|/system|/data|/sdcard)\b"""),
+            Regex("""\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/\*?|\*|/system\b|/data\b|/sdcard\b)(?=$|\s|/|;|&|\|)"""),
+            Regex("""\brm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(/\*?|\*|/system\b|/data\b|/sdcard\b)(?=$|\s|/|;|&|\|)"""),
             Regex("""\bmkfs(\.[a-z0-9]+)?\b"""),
             Regex("""\bdd\s+.*\bof=/dev/"""),
             Regex("""\b(reboot|shutdown|poweroff|halt|fastboot)\b"""),
