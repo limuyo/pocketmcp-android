@@ -18,9 +18,14 @@ import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -58,7 +63,14 @@ class ToolExecutor(
         val items: List<Map<String, Any>>,
     )
 
+    private data class ProbeCacheEntry<T>(
+        val expiresAtNs: Long,
+        val value: T,
+    )
+
     private val dirCache = ConcurrentHashMap<String, DirCacheEntry>()
+    private val deviceInfoCache = AtomicReference<ProbeCacheEntry<Map<String, Any>>?>(null)
+    private val appListCache = ConcurrentHashMap<String, ProbeCacheEntry<List<Map<String, String>>>>()
     private val totalCalls = AtomicLong(0L)
     private val totalLatencyMs = AtomicLong(0L)
     private val ioPool: ExecutorService = Executors.newFixedThreadPool(4) { r ->
@@ -77,7 +89,7 @@ class ToolExecutor(
     }
 
     fun listTools(): List<Map<String, Any>> = listOf(
-        // --- File tools (13) ---
+        // --- File tools (14) ---
         toolSchema(
             name = "fs_list",
             description = "List directory entries with 3-second TTL cache",
@@ -142,6 +154,29 @@ class ToolExecutor(
                 "max_results" to prop("integer", "Maximum matches (default 50)"),
             ),
             required = listOf("query"),
+        ),
+        toolSchema(
+            name = "fs_search_batch",
+            description = "Concurrent batch search for 1..8 queries in 1 round-trip with 2500ms per-query deadline and shared char budget",
+            properties = mapOf(
+                "queries" to mapOf(
+                    "type" to "array",
+                    "description" to "1 to 8 query strings or objects {query, path?, max_results?, case_sensitive?, search_content?}",
+                    "items" to mapOf(
+                        "type" to "object",
+                        "properties" to mapOf(
+                            "query" to prop("string", "Search keyword"),
+                            "path" to prop("string", "Optional base directory"),
+                            "max_results" to prop("integer", "Maximum matches for this query (default 30)"),
+                            "case_sensitive" to prop("boolean", "Case-sensitive matching (default false)"),
+                            "search_content" to prop("boolean", "Also search inside text files (default true)"),
+                        ),
+                        "required" to listOf("query"),
+                    ),
+                ),
+                "max_total_chars" to prop("integer", "Shared character budget across all results (default 60000)"),
+            ),
+            required = listOf("queries"),
         ),
         toolSchema(
             name = "fs_write",
@@ -211,11 +246,26 @@ class ToolExecutor(
             ),
             required = listOf("path"),
         ),
-        // --- Device tools (7) ---
+        // --- Device tools (8) ---
         toolSchema(
             name = "phone_status",
-            description = "Query battery, charging state, permission tier, device info, and metrics",
-            properties = emptyMap(),
+            description = "Query battery, charging state, permission tier, device info (60s TTL cache), and metrics",
+            properties = mapOf(
+                "force_refresh" to prop("boolean", "Bypass 60s probe cache for device info (default false)"),
+            ),
+            required = emptyList(),
+        ),
+        toolSchema(
+            name = "phone_device_spec",
+            description = "1-shot concurrent device orientation probe (device, battery, storage, network, clipboard) with 2500ms per-section timeout",
+            properties = mapOf(
+                "include" to mapOf(
+                    "type" to "array",
+                    "items" to mapOf("type" to "string"),
+                    "description" to "Optional sections to include (default: device, battery, storage, network, clipboard)",
+                ),
+                "force_refresh" to prop("boolean", "Bypass 60s probe cache for static device info (default false)"),
+            ),
             required = emptyList(),
         ),
         toolSchema(
@@ -266,17 +316,19 @@ class ToolExecutor(
         // --- App & Accessibility tools (5) ---
         toolSchema(
             name = "app_list",
-            description = "List installed launchable apps with optional keyword filter",
+            description = "List installed launchable apps with optional keyword filter and 60s TTL probe cache",
             properties = mapOf(
                 "query" to prop("string", "Optional filter by app name or package name"),
+                "force_refresh" to prop("boolean", "Bypass 60s PackageManager probe cache (default false)"),
             ),
             required = emptyList(),
         ),
         toolSchema(
             name = "app_launch",
-            description = "Launch an installed app by package name or app label",
+            description = "Launch an installed app by target (app name or package name)",
             properties = mapOf(
-                "target" to prop("string", "Package name or app display name"),
+                "target" to prop("string", "App name or package name (e.g. 'Settings' or 'com.android.settings')"),
+                "package_name" to prop("string", "Optional legacy alias for target"),
             ),
             required = listOf("target"),
         ),
@@ -290,7 +342,7 @@ class ToolExecutor(
         ),
         toolSchema(
             name = "ui_action",
-            description = "Perform an accessibility UI action (click, input, swipe, back, home, recents)",
+            description = "Perform an accessibility UI action (click, long_click, input, swipe, back, home, recents)",
             properties = mapOf(
                 "action" to prop("string", "Action type"),
                 "text" to prop("string", "Target text or input text"),
@@ -385,6 +437,7 @@ class ToolExecutor(
             "fs_batch_read" -> execFsBatchRead(args, tier)
             "fs_stat" -> execFsStat(args, tier)
             "fs_search" -> execFsSearch(args, tier)
+            "fs_search_batch" -> execFsSearchBatch(args, tier)
             "fs_write" -> execFsWrite(args, tier)
             "fs_patch" -> execFsPatch(args, tier)
             "fs_mkdir" -> execFsMkdir(args, tier)
@@ -392,7 +445,8 @@ class ToolExecutor(
             "fs_copy" -> execFsCopy(args, tier)
             "fs_zip" -> execFsZip(args, tier)
             "fs_delete" -> execFsDelete(args, tier)
-            "phone_status" -> execPhoneStatus(tier)
+            "phone_status" -> execPhoneStatus(args, tier)
+            "phone_device_spec" -> execPhoneDeviceSpec(args, tier)
             "phone_storage" -> execPhoneStorage()
             "phone_notify" -> execPhoneNotify(args)
             "phone_clipboard_get" -> mapOf("text" to deviceBridge.getClipboard())
@@ -407,8 +461,9 @@ class ToolExecutor(
             }
             "app_list" -> {
                 val q = argString(args, "query", "").takeIf { it.isNotEmpty() }
-                val apps = deviceBridge.listInstalledApps(q)
-                mapOf("count" to apps.size, "apps" to apps)
+                val forceRefresh = argBoolean(args, "force_refresh", false)
+                val (apps, cached) = getCachedAppList(q, forceRefresh)
+                mapOf("count" to apps.size, "cached" to cached, "apps" to apps)
             }
             "app_launch" -> {
                 val target = argString(args, "target", argString(args, "package_name", ""))
@@ -442,7 +497,7 @@ class ToolExecutor(
         return mcpSuccess(toJsonValue(data))
     }
 
-    // ==================== File Engine (13 tools) ====================
+    // ==================== File Engine (14 tools) ====================
 
     private fun execFsList(args: JSONObject, tier: PermissionTier): Map<String, Any> {
         val rawPath = argString(args, "path", "")
@@ -562,7 +617,27 @@ class ToolExecutor(
                 }
             }
         }
-        val results = ioPool.invokeAll(tasks).map { it.get() }
+        val futures = ioPool.invokeAll(tasks, IO_BATCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        val results = paths.zip(futures).map { (p, f) ->
+            if (f.isCancelled) {
+                mapOf(
+                    "requestedPath" to p,
+                    "ok" to false,
+                    "error" to "Read timed out",
+                )
+            } else {
+                try {
+                    f.get()
+                } catch (e: Exception) {
+                    val cause = e.cause ?: e
+                    mapOf(
+                        "requestedPath" to p,
+                        "ok" to false,
+                        "error" to (cause.message ?: "Read failed"),
+                    )
+                }
+            }
+        }
         return mapOf("count" to results.size, "files" to results)
     }
 
@@ -714,7 +789,16 @@ class ToolExecutor(
                 }
             }
         }
-        ioPool.invokeAll(tasks).forEach { it.get() }
+        val futures = ioPool.invokeAll(tasks, IO_BATCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        futures.forEach { f ->
+            if (!f.isCancelled) {
+                try {
+                    f.get()
+                } catch (_: Exception) {
+                    // Ignore individual worker failures
+                }
+            }
+        }
 
         return mapOf(
             "query" to query,
@@ -722,6 +806,227 @@ class ToolExecutor(
             "count" to matches.size,
             "matches" to matches.toList(),
         )
+    }
+
+    private data class BatchSearchSpec(
+        val query: String,
+        val path: String,
+        val maxResults: Int,
+        val caseSensitive: Boolean,
+        val searchContent: Boolean,
+    )
+
+    private fun execFsSearchBatch(args: JSONObject, tier: PermissionTier): Map<String, Any> {
+        val rawArr = args.optJSONArray("queries")
+            ?: throw IllegalArgumentException("queries array is required")
+        require(rawArr.length() in 1..MAX_BATCH_SEARCH_QUERIES) {
+            "queries must contain between 1 and $MAX_BATCH_SEARCH_QUERIES items"
+        }
+        val maxTotalChars = argInt(args, "max_total_chars", DEFAULT_BATCH_SEARCH_MAX_CHARS)
+            .coerceIn(1024, 262_144)
+
+        val specs = ArrayList<BatchSearchSpec>(rawArr.length())
+        for (i in 0 until rawArr.length()) {
+            when (val item = rawArr.opt(i)) {
+                is JSONObject -> {
+                    val q = argString(item, "query", "").trim()
+                    require(q.isNotEmpty()) { "queries[$i].query is required" }
+                    specs.add(
+                        BatchSearchSpec(
+                            query = q,
+                            path = argString(item, "path", ""),
+                            maxResults = argInt(item, "max_results", 30).coerceIn(1, 200),
+                            caseSensitive = argBoolean(item, "case_sensitive", false),
+                            searchContent = argBoolean(item, "search_content", true),
+                        ),
+                    )
+                }
+                is String -> {
+                    val q = item.trim()
+                    require(q.isNotEmpty()) { "queries[$i] must not be blank" }
+                    specs.add(
+                        BatchSearchSpec(
+                            query = q,
+                            path = "",
+                            maxResults = 30,
+                            caseSensitive = false,
+                            searchContent = true,
+                        ),
+                    )
+                }
+                else -> throw IllegalArgumentException("queries[$i] must be a string or object")
+            }
+        }
+
+        val submitNs = System.nanoTime()
+        val futures: List<Pair<BatchSearchSpec, Future<Map<String, Any>>>> = specs.map { spec ->
+            val deadlineNs = submitNs + BATCH_QUERY_TIMEOUT_MS * 1_000_000L
+            val future = ioPool.submit(
+                Callable {
+                    runSingleBatchSearch(spec, tier, deadlineNs)
+                },
+            )
+            spec to future
+        }
+
+        val rawResults = ArrayList<Map<String, Any>>(specs.size)
+        for ((spec, future) in futures) {
+            val remainingMs = ((submitNs + BATCH_QUERY_TIMEOUT_MS * 1_000_000L - System.nanoTime()) / 1_000_000L)
+                .coerceAtLeast(1L)
+            val res = try {
+                future.get(remainingMs, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                future.cancel(true)
+                mapOf(
+                    "query" to spec.query,
+                    "path" to spec.path,
+                    "ok" to false,
+                    "timeout" to true,
+                    "count" to 0,
+                    "matches" to emptyList<Map<String, Any>>(),
+                )
+            } catch (e: Exception) {
+                val cause = e.cause ?: e
+                mapOf(
+                    "query" to spec.query,
+                    "path" to spec.path,
+                    "ok" to false,
+                    "error" to (cause.message ?: cause.javaClass.simpleName),
+                    "count" to 0,
+                    "matches" to emptyList<Map<String, Any>>(),
+                )
+            }
+            rawResults.add(res)
+        }
+
+        var usedChars = 0
+        var budgetTruncated = false
+        val finalResults = ArrayList<Map<String, Any>>(rawResults.size)
+        for (res in rawResults) {
+            @Suppress("UNCHECKED_CAST")
+            val matches = res["matches"] as? List<Map<String, Any>> ?: emptyList()
+            val kept = ArrayList<Map<String, Any>>(matches.size)
+            var itemTruncated = false
+            for (m in matches) {
+                val estChars = (m["path"]?.toString()?.length ?: 0) +
+                    (m["snippet"]?.toString()?.length ?: 0) + 48
+                if (usedChars + estChars > maxTotalChars) {
+                    budgetTruncated = true
+                    itemTruncated = true
+                    break
+                }
+                usedChars += estChars
+                kept.add(m)
+            }
+            val mutable = LinkedHashMap<String, Any>(res)
+            mutable["matches"] = kept
+            mutable["count"] = kept.size
+            if (itemTruncated) mutable["budgetTruncated"] = true
+            finalResults.add(mutable)
+        }
+
+        return mapOf(
+            "queryCount" to specs.size,
+            "maxTotalChars" to maxTotalChars,
+            "usedChars" to usedChars,
+            "budgetTruncated" to budgetTruncated,
+            "results" to finalResults,
+        )
+    }
+
+    private fun runSingleBatchSearch(
+        spec: BatchSearchSpec,
+        tier: PermissionTier,
+        deadlineNs: Long,
+    ): Map<String, Any> {
+        val root = resolvePath(spec.path, tier)
+        require(root.exists() && root.isDirectory) { "Directory not found: ${root.path}" }
+
+        val needle = if (spec.caseSensitive) spec.query else spec.query.lowercase(Locale.ROOT)
+        val matches = ArrayList<Map<String, Any>>()
+        val stack = ArrayDeque<File>()
+        stack.add(root)
+        var scannedFiles = 0
+        var timedOut = false
+
+        while (stack.isNotEmpty() && scannedFiles < MAX_SEARCH_SCAN_FILES && matches.size < spec.maxResults) {
+            if (System.nanoTime() >= deadlineNs || Thread.currentThread().isInterrupted) {
+                timedOut = true
+                break
+            }
+            val dir = stack.removeLast()
+            val files = dir.listFiles() ?: continue
+            for (f in files) {
+                if (System.nanoTime() >= deadlineNs || Thread.currentThread().isInterrupted) {
+                    timedOut = true
+                    break
+                }
+                if (f.isDirectory) {
+                    if (!SKIP_SEARCH_DIRS.contains(f.name) && !f.name.startsWith(".")) {
+                        stack.add(f)
+                    }
+                    continue
+                }
+                scannedFiles++
+                if (scannedFiles > MAX_SEARCH_SCAN_FILES || matches.size >= spec.maxResults) break
+
+                val fileNameToCheck = if (spec.caseSensitive) f.name else f.name.lowercase(Locale.ROOT)
+                if (fileNameToCheck.contains(needle)) {
+                    matches.add(
+                        mapOf(
+                            "path" to f.canonicalPath,
+                            "matchType" to "filename",
+                            "line" to 0,
+                            "snippet" to f.name,
+                        ),
+                    )
+                    if (matches.size >= spec.maxResults) break
+                }
+
+                if (spec.searchContent && isSearchableTextFile(f)) {
+                    try {
+                        BufferedReader(
+                            InputStreamReader(FileInputStream(f), StandardCharsets.UTF_8),
+                            8192,
+                        ).use { br ->
+                            var lineNo = 0
+                            while (matches.size < spec.maxResults) {
+                                if ((lineNo and 0x3F) == 0 && (System.nanoTime() >= deadlineNs || Thread.currentThread().isInterrupted)) {
+                                    timedOut = true
+                                    break
+                                }
+                                val line = br.readLine() ?: break
+                                lineNo++
+                                val hay = if (spec.caseSensitive) line else line.lowercase(Locale.ROOT)
+                                if (hay.contains(needle)) {
+                                    matches.add(
+                                        mapOf(
+                                            "path" to f.canonicalPath,
+                                            "matchType" to "content",
+                                            "line" to lineNo,
+                                            "snippet" to line.trim().take(200),
+                                        ),
+                                    )
+                                    break
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // Ignore unreadable files
+                    }
+                }
+            }
+        }
+
+        val out = LinkedHashMap<String, Any>()
+        out["query"] = spec.query
+        out["path"] = root.canonicalPath
+        out["ok"] = !timedOut
+        if (timedOut) out["timeout"] = true
+        out["scannedFiles"] = scannedFiles
+        out["count"] = matches.size
+        out["matches"] = matches
+        return out
     }
 
     private fun execFsWrite(args: JSONObject, tier: PermissionTier): Map<String, Any> {
@@ -1004,8 +1309,10 @@ class ToolExecutor(
 
     // ==================== Device & System Tools ====================
 
-    private fun execPhoneStatus(tier: PermissionTier): Map<String, Any> {
+    private fun execPhoneStatus(args: JSONObject, tier: PermissionTier): Map<String, Any> {
         val (calls, avgMs) = getStats()
+        val forceRefresh = argBoolean(args, "force_refresh", false)
+        val (deviceInfo, cached) = getCachedDeviceInfo(forceRefresh)
         return mapOf(
             "batteryPercent" to deviceBridge.getBatteryPercent(),
             "charging" to deviceBridge.isCharging(),
@@ -1013,8 +1320,139 @@ class ToolExecutor(
             "permissionTierCode" to tier.code,
             "totalCalls" to calls,
             "avgLatencyMs" to avgMs,
-            "device" to deviceBridge.getDeviceInfo(),
+            "deviceInfoCached" to cached,
+            "device" to deviceInfo,
         )
+    }
+
+    private fun execPhoneDeviceSpec(args: JSONObject, tier: PermissionTier): Map<String, Any> {
+        val startNs = System.nanoTime()
+        val forceRefresh = argBoolean(args, "force_refresh", false)
+        val requestedRaw = argStringList(args, "include")
+            .map { it.lowercase(Locale.ROOT) }
+            .distinct()
+        val requested = if (requestedRaw.isEmpty()) DEFAULT_DEVICE_SPEC_SECTIONS else requestedRaw
+
+        val futures = LinkedHashMap<String, Future<Map<String, Any>>>()
+        for (section in requested) {
+            futures[section] = ioPool.submit(
+                Callable<Map<String, Any>> {
+                    when (section) {
+                        "device" -> {
+                            val (info, cached) = getCachedDeviceInfo(forceRefresh)
+                            val out = LinkedHashMap<String, Any>(info)
+                            out["cached"] = cached
+                            out["permissionTier"] = tier.name
+                            out["permissionTierCode"] = tier.code
+                            out
+                        }
+                        "battery" -> mapOf(
+                            "batteryPercent" to deviceBridge.getBatteryPercent(),
+                            "charging" to deviceBridge.isCharging(),
+                        )
+                        "storage" -> execPhoneStorage()
+                        "network" -> probeNetworkInterfaces()
+                        "clipboard" -> {
+                            val text = deviceBridge.getClipboard()
+                            mapOf(
+                                "length" to text.length,
+                                "preview" to text.take(512),
+                                "truncated" to (text.length > 512),
+                            )
+                        }
+                        else -> mapOf("supported" to false, "error" to "Unknown section: $section")
+                    }
+                },
+            )
+        }
+
+        val deadlineNs = startNs + PROBE_SECTION_TIMEOUT_MS * 1_000_000L
+        val sections = LinkedHashMap<String, Any>()
+        for ((section, future) in futures) {
+            val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+            sections[section] = try {
+                future.get(remainingMs, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                future.cancel(true)
+                mapOf("timeout" to true)
+            } catch (e: Exception) {
+                val cause = e.cause ?: e
+                mapOf("error" to (cause.message ?: cause.javaClass.simpleName))
+            }
+        }
+
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        return mapOf(
+            "requested" to requested,
+            "elapsedMs" to elapsedMs,
+            "sections" to sections,
+        )
+    }
+
+    private fun probeNetworkInterfaces(): Map<String, Any> {
+        val interfaces = ArrayList<Map<String, Any>>()
+        try {
+            val en = NetworkInterface.getNetworkInterfaces()
+            while (en != null && en.hasMoreElements()) {
+                val nif = en.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val ipv4 = ArrayList<String>()
+                val ipv6 = ArrayList<String>()
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr.isLoopbackAddress) continue
+                    val host = addr.hostAddress?.substringBefore('%') ?: continue
+                    if (addr is Inet4Address) ipv4.add(host) else ipv6.add(host)
+                }
+                if (ipv4.isNotEmpty() || ipv6.isNotEmpty()) {
+                    interfaces.add(
+                        mapOf(
+                            "name" to nif.name,
+                            "ipv4" to ipv4,
+                            "ipv6" to ipv6,
+                        ),
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            return mapOf(
+                "hasActiveInterface" to false,
+                "error" to (e.message ?: e.javaClass.simpleName),
+            )
+        }
+        return mapOf(
+            "hasActiveInterface" to interfaces.isNotEmpty(),
+            "interfaceCount" to interfaces.size,
+            "interfaces" to interfaces,
+        )
+    }
+
+    private fun getCachedDeviceInfo(forceRefresh: Boolean): Pair<Map<String, Any>, Boolean> {
+        val nowNs = System.nanoTime()
+        if (!forceRefresh) {
+            val cached = deviceInfoCache.get()
+            if (cached != null && (nowNs - cached.expiresAtNs) <= 0L) {
+                return cached.value to true
+            }
+        }
+        val fresh = deviceBridge.getDeviceInfo()
+        deviceInfoCache.set(ProbeCacheEntry(nowNs + PROBE_CACHE_TTL_NS, fresh))
+        return fresh to false
+    }
+
+    private fun getCachedAppList(query: String?, forceRefresh: Boolean): Pair<List<Map<String, String>>, Boolean> {
+        val key = query.orEmpty().trim().lowercase(Locale.ROOT)
+        val nowNs = System.nanoTime()
+        if (!forceRefresh) {
+            val cached = appListCache[key]
+            if (cached != null && (nowNs - cached.expiresAtNs) <= 0L) {
+                return cached.value to true
+            }
+        }
+        val fresh = deviceBridge.listInstalledApps(query)
+        appListCache[key] = ProbeCacheEntry(nowNs + PROBE_CACHE_TTL_NS, fresh)
+        return fresh to false
     }
 
     private fun execPhoneStorage(): Map<String, Any> = mapOf(
@@ -1217,7 +1655,11 @@ class ToolExecutor(
         if (!args.has(key) || args.isNull(key)) return emptyList()
         return when (val v = args.opt(key)) {
             is JSONArray -> (0 until v.length()).mapNotNull { i ->
-                v.opt(i)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                if (v.isNull(i)) return@mapNotNull null
+                when (val elem = v.opt(i)) {
+                    is String -> elem.trim().takeIf { it.isNotEmpty() }
+                    else -> null
+                }
             }
             is String -> v.split(",", "\n").map { it.trim() }.filter { it.isNotEmpty() }
             else -> emptyList()
@@ -1335,12 +1777,22 @@ class ToolExecutor(
 
     companion object {
         private const val DIR_CACHE_TTL_MS = 3_000L
+        private const val PROBE_CACHE_TTL_MS = 60_000L
+        private const val PROBE_CACHE_TTL_NS = PROBE_CACHE_TTL_MS * 1_000_000L
         private const val DEFAULT_APPROVAL_TIMEOUT_SEC = 30
         private const val MAX_BATCH_READ_FILES = 20
+        private const val MAX_BATCH_SEARCH_QUERIES = 8
+        private const val DEFAULT_BATCH_SEARCH_MAX_CHARS = 60_000
+        private const val BATCH_QUERY_TIMEOUT_MS = 2_500L
+        private const val IO_BATCH_TIMEOUT_MS = 15_000L
+        private const val PROBE_SECTION_TIMEOUT_MS = 2_500L
         private const val MAX_SEARCH_SCAN_FILES = 4_000
         private const val MAX_SEARCH_FILE_BYTES = 2L * 1024 * 1024
         private const val MAX_ZIP_EXTRACT_BYTES = 128L * 1024 * 1024
         private const val MAX_CMD_OUTPUT_CHARS = 32_768
+        private val DEFAULT_DEVICE_SPEC_SECTIONS = listOf(
+            "device", "battery", "storage", "network", "clipboard",
+        )
 
         private val HIGH_IMPACT_TOOLS = setOf(
             "fs_delete",
@@ -1352,9 +1804,9 @@ class ToolExecutor(
         )
 
         private val KNOWN_TOOLS = setOf(
-            "fs_list", "fs_tree", "fs_read", "fs_batch_read", "fs_stat", "fs_search",
+            "fs_list", "fs_tree", "fs_read", "fs_batch_read", "fs_stat", "fs_search", "fs_search_batch",
             "fs_write", "fs_patch", "fs_mkdir", "fs_move", "fs_copy", "fs_zip", "fs_delete",
-            "phone_status", "phone_storage", "phone_notify", "phone_clipboard_get",
+            "phone_status", "phone_device_spec", "phone_storage", "phone_notify", "phone_clipboard_get",
             "phone_clipboard_set", "phone_open_url", "phone_vibrate",
             "app_list", "app_launch", "ui_tree", "ui_action", "ui_wait_for",
             "system_cmd",
