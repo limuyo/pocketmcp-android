@@ -431,7 +431,7 @@ private fun BrandTopBar(snapshot: ServiceSnapshot) {
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = "v2.0",
+                    text = "v2.1.0",
                     color = TextSecondary,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
@@ -1023,9 +1023,9 @@ private fun AccessTab(
             Spacer(modifier = Modifier.height(10.dp))
 
             val tierOptions = listOf(
-                Triple(PermissionTier.APPROVAL_REQUIRED, "01 需要审核", "全部 26 项工具调用均需手机端人工确认"),
+                Triple(PermissionTier.APPROVAL_REQUIRED, "01 需要审核", "全部 28 项工具调用均需手机端人工确认"),
                 Triple(PermissionTier.FILES_READ_WRITE, "02 文件读写", "自动放行只读、文件读写与设备信息查询；删除与控制需审核"),
-                Triple(PermissionTier.FULL_ACCESS, "03 完全访问", "全盘读写删、应用启动、剪贴板与无障碍 UI 控制全部自动放行"),
+                Triple(PermissionTier.FULL_ACCESS, "03 完全访问", "全盘读写删、应用启动、剪贴板与无障碍 UI 控制静默放行，仍拦截高危破坏性系统命令"),
             )
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1093,22 +1093,22 @@ private fun AccessTab(
             }
         }
 
-        // Capability Scope Matrix for Current Tier (26 tools)
+        // Capability Scope Matrix for Current Tier (28 tools)
         ObsidianCard {
-            SectionCaption("当前档位能力矩阵（共 26 项工具）")
+            SectionCaption("当前档位能力矩阵（共 28 项工具）")
             Spacer(modifier = Modifier.height(8.dp))
             val (autoText, confirmText) = when (currentTier) {
                 PermissionTier.APPROVAL_REQUIRED -> Pair(
                     "无自动放行（严格零信任模式）",
-                    "全部 26 项工具：文件系统 12 项、设备与系统 6 项、应用与剪贴板 4 项、无障碍 UI 控制 4 项均需弹窗确认",
+                    "全部 28 项工具：文件系统 14 项、设备与系统 7 项、应用与剪贴板 4 项、无障碍 UI 控制 3 项均需弹窗确认",
                 )
                 PermissionTier.FILES_READ_WRITE -> Pair(
-                    "自动放行：设备状态/电量/信息、目录列举、文件读取/搜索/哈希/统计、新建/写入/追加/编辑/重命名、剪贴板读取、已安装应用列表",
-                    "需确认：文件与目录删除、打开网址、震动与通知、写入剪贴板、启动应用、无障碍控件树与点击/输入/滑动/等待文本",
+                    "自动放行 22 项工具：工作区文件读写/批量读取/并发搜索/压缩、设备状态与综合探测、存储查询、通知与震动、剪贴板读写、已安装应用列表、无障碍控件树抓取",
+                    "需确认 6 项高影响工具：fs_delete 删除文件、app_launch 启动应用、ui_action 无障碍操作、ui_wait_for 等待控件、phone_open_url 打开链接、system_cmd 系统命令",
                 )
                 PermissionTier.FULL_ACCESS -> Pair(
-                    "自动放行全部 26 项工具：全盘文件读写删、设备状态与通知、剪贴板读写、应用检索与启动、无障碍控件树抓取与自动点击/输入/长按/滑动",
-                    "无拦截（高风险模式，建议仅在受信任会话期间开启）",
+                    "静默放行全部 28 项工具：全盘文件读写删与并发搜索、设备探测与通知、剪贴板读写、应用检索与启动、无障碍控件树抓取与点击/长按/输入/滑动",
+                    "全部 28 项工具无需弹窗确认，但 system_cmd 仍强制拦截高危破坏性命令模式（DESTRUCTIVE_CMD_PATTERNS）",
                 )
             }
             CapabilityRow(title = "自动放行", body = autoText, accent = AccentEmerald)
@@ -1277,7 +1277,7 @@ private fun ConnectTab(
               "url": "$publicUrl",
               "transport": "streamable-http",
               "headers": {
-                "Authorization": "Bearer <YOUR_TOKEN>"
+                "Authorization": "Bearer <YOUR_ACCESS_TOKEN>"
               }
             }
           }
