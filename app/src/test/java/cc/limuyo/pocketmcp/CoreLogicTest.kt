@@ -1,7 +1,6 @@
 package cc.limuyo.pocketmcp
 
 import cc.limuyo.pocketmcp.mcp.McpHttpServer
-import cc.limuyo.pocketmcp.model.PairingRequest
 import cc.limuyo.pocketmcp.model.PermissionTier
 import cc.limuyo.pocketmcp.security.SecurityStore
 import cc.limuyo.pocketmcp.tools.ApprovalCallback
@@ -108,16 +107,16 @@ class CoreLogicTest {
     )
 
     @Test
-    fun testAll26ToolsRegistered() {
+    fun testAll28ToolsRegistered() {
         val executor = newExecutor(AtomicReference(PermissionTier.FULL_ACCESS))
         val tools = executor.listTools()
         val names = tools.map { it["name"].toString() }.toSet()
-        assertEquals(26, tools.size)
-        assertEquals(26, names.size)
+        assertEquals(28, tools.size)
+        assertEquals(28, names.size)
         val expected = setOf(
-            "fs_list", "fs_tree", "fs_read", "fs_batch_read", "fs_stat", "fs_search",
+            "fs_list", "fs_tree", "fs_read", "fs_batch_read", "fs_stat", "fs_search", "fs_search_batch",
             "fs_write", "fs_patch", "fs_mkdir", "fs_move", "fs_copy", "fs_zip", "fs_delete",
-            "phone_status", "phone_storage", "phone_notify", "phone_clipboard_get",
+            "phone_status", "phone_storage", "phone_device_spec", "phone_notify", "phone_clipboard_get",
             "phone_clipboard_set", "phone_open_url", "phone_vibrate",
             "app_list", "app_launch", "ui_tree", "ui_action", "ui_wait_for",
             "system_cmd",
@@ -145,7 +144,7 @@ class CoreLogicTest {
         assertFalse(storeB.verifyBearerToken(token2))
         assertNull(storeB.verifyAnyToken(token2))
 
-        // Full OAuth 2.1 + PKCE S256 + Refresh Token replay family revocation
+        // Full OAuth 2.1 + PKCE S256 + 10s multi-tab refresh grace window + post-grace replay revocation
         val reg = storeA.registerClient("Claude", listOf("https://claude.ai/callback"), "10.0.0.1")
         assertTrue(reg.ok)
         val client = reg.value!!
@@ -183,7 +182,14 @@ class CoreLogicTest {
         val pair2 = rotated.value!!
         assertNotNull(storeB.verifyAnyToken(pair2.accessToken))
 
-        // Replaying old refresh token revokes the entire familyId (including pair2 access token)
+        // Concurrent/multi-tab retry within 10s grace window succeeds without revoking pair2
+        fakeClockMs += 5_000L
+        val graceRetry = storeA.refreshAccessToken(pair1.refreshToken, client.clientId)
+        assertTrue(graceRetry.ok)
+        assertNotNull(storeB.verifyAnyToken(pair2.accessToken))
+
+        // Replaying old refresh token AFTER 10s grace window revokes the entire familyId
+        fakeClockMs += 11_000L
         val replay = storeA.refreshAccessToken(pair1.refreshToken, client.clientId)
         assertFalse(replay.ok)
         assertNull(storeB.verifyAnyToken(pair2.accessToken))
@@ -235,7 +241,7 @@ class CoreLogicTest {
                 )
                 assertEquals(200, r2.status)
                 val toolsArr = JSONObject(r2.body).getJSONObject("result").getJSONArray("tools")
-                assertEquals(26, toolsArr.length())
+                assertEquals(28, toolsArr.length())
 
                 // Request 3 on SAME TCP connection: tools/call phone_status
                 val r3 = sendRawHttp(
@@ -248,6 +254,68 @@ class CoreLogicTest {
                 )
                 assertEquals(200, r3.status)
                 assertEquals(1L, observedCalls.get())
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun testHeadMcpWellKnownRoutesAndUnauthDiscoveryBurst() {
+        val store = newStore()
+        store.initBearerToken()
+        val executor = newExecutor(AtomicReference(PermissionTier.FULL_ACCESS))
+        val server = McpHttpServer(
+            port = 0,
+            publicUrl = "https://mcp.limuyo.loc.cc",
+            securityStore = store,
+            toolExecutor = executor,
+        )
+        server.start()
+        try {
+            val boundPort = server.getBoundPort()
+            Socket("127.0.0.1", boundPort).use { socket ->
+                socket.tcpNoDelay = true
+                socket.soTimeout = 5000
+                val out = BufferedOutputStream(socket.getOutputStream())
+                val inp = BufferedInputStream(socket.getInputStream())
+
+                // HEAD /mcp returns 200 with MCP-Protocol-Version header
+                val headResp = sendRawHttp(out, inp, "HEAD", "/mcp", null, "")
+                assertEquals(200, headResp.status)
+                assertFalse(headResp.headers["mcp-protocol-version"].isNullOrBlank())
+
+                // All 5 .well-known discovery endpoints return 200 JSON
+                val wellKnownRoutes = listOf(
+                    "/.well-known/oauth-protected-resource",
+                    "/.well-known/oauth-protected-resource/mcp",
+                    "/.well-known/oauth-authorization-server",
+                    "/.well-known/oauth-authorization-server/mcp",
+                    "/.well-known/openid-configuration",
+                )
+                for (route in wellKnownRoutes) {
+                    val r = sendRawHttp(out, inp, "GET", route, null, "")
+                    assertEquals("Expected 200 for $route", 200, r.status)
+                    val parsed = JSONObject(r.body)
+                    assertTrue("Expected non-empty JSON for $route", parsed.length() > 0)
+                }
+
+                // Unauthenticated /mcp discovery burst (25 requests) must return 401 + WWW-Authenticate, NEVER 429
+                for (i in 1..25) {
+                    val r = sendRawHttp(
+                        out,
+                        inp,
+                        "POST",
+                        "/mcp",
+                        null,
+                        """{"jsonrpc":"2.0","id":$i,"method":"initialize","params":{}}""",
+                    )
+                    assertEquals("Burst request $i should be 401, not 429", 401, r.status)
+                    assertTrue(
+                        "Burst request $i missing WWW-Authenticate",
+                        r.headers["www-authenticate"]?.contains("Bearer") == true,
+                    )
+                }
             }
         } finally {
             server.stop()
@@ -337,6 +405,70 @@ class CoreLogicTest {
     }
 
     @Test
+    fun testFsSearchBatchParallelBudgetAndPathJail() {
+        val executor = newExecutor(AtomicReference(PermissionTier.FILES_READ_WRITE))
+        executor.execute(
+            "fs_write",
+            JSONObject().put("path", "notes/alpha.txt").put("content", "alpha_token " + "x".repeat(400)),
+            "tester",
+        )
+        executor.execute(
+            "fs_write",
+            JSONObject().put("path", "notes/beta.txt").put("content", "beta_token " + "y".repeat(400)),
+            "tester",
+        )
+
+        val res = executor.execute(
+            "fs_search_batch",
+            JSONObject()
+                .put("path", "notes")
+                .put("queries", JSONArray(listOf("alpha_token", "beta_token")))
+                .put("max_chars", 2000),
+            "tester",
+        )
+        assertFalse(res.getBoolean("isError"))
+        val payloadText = res.getJSONArray("content").getJSONObject(0).getString("text")
+        assertTrue(payloadText.contains("alpha_token") || payloadText.contains("alpha.txt"))
+        assertTrue(payloadText.contains("beta_token") || payloadText.contains("beta.txt"))
+
+        // Tight char budget stays bounded
+        val tightRes = executor.execute(
+            "fs_search_batch",
+            JSONObject()
+                .put("path", "notes")
+                .put("queries", JSONArray(listOf("alpha_token", "beta_token")))
+                .put("max_chars", 256),
+            "tester",
+        )
+        assertFalse(tightRes.getBoolean("isError"))
+        val tightText = tightRes.getJSONArray("content").getJSONObject(0).getString("text")
+        assertTrue(tightText.length <= 2048)
+
+        // Path jail blocks directory traversal in FILES_READ_WRITE
+        val jailRes = executor.execute(
+            "fs_search_batch",
+            JSONObject()
+                .put("path", "../../etc")
+                .put("queries", JSONArray(listOf("root"))),
+            "tester",
+        )
+        assertTrue(jailRes.getBoolean("isError"))
+    }
+
+    @Test
+    fun testPhoneDeviceSpecConcurrentOrientation() {
+        val approvals = AtomicInteger(0)
+        val executor = newExecutor(AtomicReference(PermissionTier.FILES_READ_WRITE), approvals)
+        val res = executor.execute("phone_device_spec", JSONObject(), "tester")
+        assertFalse(res.getBoolean("isError"))
+        assertEquals(0, approvals.get())
+        val text = res.getJSONArray("content").getJSONObject(0).getString("text")
+        val spec = JSONObject(text)
+        assertTrue(spec.length() >= 2)
+        assertTrue(text.contains("TestPhone") || text.contains("battery") || text.contains("storage"))
+    }
+
+    @Test
     fun testThreeTierPermissionMatrixAndDestructiveCmdGuard() {
         val tierRef = AtomicReference(PermissionTier.APPROVAL_REQUIRED)
         val approvals = AtomicInteger(0)
@@ -386,21 +518,27 @@ class CoreLogicTest {
         inp: BufferedInputStream,
         method: String,
         path: String,
-        bearer: String,
+        bearer: String?,
         body: String,
     ): RawHttpResponse {
         val bodyBytes = body.toByteArray(StandardCharsets.UTF_8)
         val req = buildString {
             append("$method $path HTTP/1.1\r\n")
             append("Host: 127.0.0.1\r\n")
-            append("Authorization: Bearer $bearer\r\n")
-            append("Content-Type: application/json\r\n")
+            if (bearer != null) {
+                append("Authorization: Bearer $bearer\r\n")
+            }
+            if (bodyBytes.isNotEmpty()) {
+                append("Content-Type: application/json\r\n")
+            }
             append("Connection: keep-alive\r\n")
             append("Content-Length: ${bodyBytes.size}\r\n")
             append("\r\n")
         }
         out.write(req.toByteArray(StandardCharsets.UTF_8))
-        out.write(bodyBytes)
+        if (bodyBytes.isNotEmpty()) {
+            out.write(bodyBytes)
+        }
         out.flush()
 
         val statusLine = readLine(inp)
@@ -413,6 +551,9 @@ class CoreLogicTest {
             if (idx > 0) {
                 headers[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
             }
+        }
+        if (method.equals("HEAD", ignoreCase = true)) {
+            return RawHttpResponse(status, headers, "")
         }
         val len = headers["content-length"]?.toIntOrNull() ?: 0
         val respBytes = ByteArray(len)

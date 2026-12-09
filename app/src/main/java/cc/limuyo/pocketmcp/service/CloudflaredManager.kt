@@ -14,7 +14,8 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Manages the bundled ARM64 cloudflared binary packaged as libcloudflared.so
  * inside nativeLibraryDir (bypassing Android 10+ noexec restrictions via extractNativeLibs="true").
- * Runs 4-HA HTTP/2 connections with fast exponential backoff and network-switch rapid reconnect.
+ * Runs 4-HA HTTP/2 connections with fast exponential backoff, network-switch rapid reconnect,
+ * and clean graceful shutdown.
  */
 class CloudflaredManager(
     private val context: Context,
@@ -23,9 +24,10 @@ class CloudflaredManager(
 ) {
     companion object {
         private const val BINARY_NAME = "libcloudflared.so"
-        private const val TARGET_HA_CONNECTIONS = 4
+        const val TARGET_HA_CONNECTIONS = 4
         private val BACKOFF_STEPS_MS = longArrayOf(1_000L, 2_000L, 4_000L, 10_000L)
         private const val FAST_RECONNECT_DEBOUNCE_MS = 1_500L
+        private const val GRACEFUL_SHUTDOWN_WAIT_MS = 2_000L
         private val CONN_INDEX_REGEX = Regex("""connIndex=(\d+)""")
     }
 
@@ -99,7 +101,17 @@ class CloudflaredManager(
         running.set(false)
         fastReconnectRequested.set(false)
         destroyProcessQuietly(currentProcess.getAndSet(null))
-        workerThread.getAndSet(null)?.interrupt()
+        val worker = workerThread.getAndSet(null)
+        if (worker != null) {
+            worker.interrupt()
+            if (worker !== Thread.currentThread()) {
+                try {
+                    worker.join(GRACEFUL_SHUTDOWN_WAIT_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }
         registeredIndices.clear()
         updateStatus(false, 0)
     }
@@ -241,13 +253,31 @@ class CloudflaredManager(
     private fun destroyProcessQuietly(process: Process?) {
         if (process == null) return
         try {
-            process.destroy()
-            if (!process.waitFor(1500, TimeUnit.MILLISECONDS)) {
-                process.destroyForcibly()
+            if (process.isAlive) {
+                process.destroy()
+                if (!process.waitFor(GRACEFUL_SHUTDOWN_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                    process.destroyForcibly()
+                    process.waitFor(500L, TimeUnit.MILLISECONDS)
+                }
             }
         } catch (_: Exception) {
             try {
-                process.destroyForcibly()
+                if (process.isAlive) {
+                    process.destroyForcibly()
+                }
+            } catch (_: Exception) {
+            }
+        } finally {
+            try {
+                process.inputStream.close()
+            } catch (_: Exception) {
+            }
+            try {
+                process.outputStream.close()
+            } catch (_: Exception) {
+            }
+            try {
+                process.errorStream.close()
             } catch (_: Exception) {
             }
         }
