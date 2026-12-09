@@ -118,6 +118,13 @@ class SecurityStore(
         var revoked: Boolean = false,
     )
 
+    private data class RotatedRefreshEntry(
+        val tokenPair: TokenPair,
+        val clientId: String,
+        val familyId: String,
+        val rotatedAtMs: Long,
+    )
+
     private data class IpFailureBucket(
         val failedAtMs: MutableList<Long> = mutableListOf(),
         var lockedUntilMs: Long = 0L,
@@ -132,8 +139,21 @@ class SecurityStore(
     private val authCodes = HashMap<String, AuthCodeRecord>()
     private val accessTokens = HashMap<String, AccessTokenRecord>()
     private val refreshTokens = HashMap<String, RefreshTokenRecord>()
-    private val ipFailures = HashMap<String, IpFailureBucket>()
-    private val dcrRateLimits = HashMap<String, MutableList<Long>>()
+
+    // Bounded LRU rate limiters preventing unbounded memory growth from spoofed IPs
+    private val ipFailures = object : LinkedHashMap<String, IpFailureBucket>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, IpFailureBucket>?): Boolean {
+            return size > MAX_RATE_LIMIT_ENTRIES
+        }
+    }
+    private val dcrRateLimits = object : LinkedHashMap<String, MutableList<Long>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MutableList<Long>>?): Boolean {
+            return size > MAX_RATE_LIMIT_ENTRIES
+        }
+    }
+
+    // 10s multi-tab OAuth refresh token rotation grace window cache (oldTokenHash -> rotated pair)
+    private val refreshRotationGrace = ConcurrentHashMap<String, RotatedRefreshEntry>()
 
     // Lock-free hot caches for microsecond O(1) zero-disk-IO token verification
     @Volatile
@@ -238,6 +258,7 @@ class SecurityStore(
             secretRemove(KEY_BEARER_HASH)
             hotBearerHashBytes = null
             hotAccessTokens.clear()
+            refreshRotationGrace.clear()
             accessTokens.clear()
             refreshTokens.clear()
             authCodes.clear()
@@ -568,8 +589,32 @@ class SecurityStore(
                 httpStatus = 400,
             )
 
-        // Replay detection: reusing an already-rotated or revoked refresh token revokes the entire familyId
-        if (rec.used || rec.revoked) {
+        if (!clientId.isNullOrBlank() && rec.clientId != clientId) {
+            return@synchronized SecurityResult.failure(
+                errorCode = "invalid_grant",
+                errorDescription = "client_id mismatch",
+                httpStatus = 400,
+            )
+        }
+
+        if (rec.revoked) {
+            revokeFamilyLocked(rec.familyId)
+            persistStateLocked()
+            return@synchronized SecurityResult.failure(
+                errorCode = "invalid_grant",
+                errorDescription = "Refresh token replay detected; entire token family revoked",
+                httpStatus = 400,
+            )
+        }
+
+        // 10s multi-tab grace window: return the same rotated pair if within grace window;
+        // after 10s, replay of a rotated token revokes the entire token family.
+        if (rec.used) {
+            val graceEntry = refreshRotationGrace[tokenHash]
+            if (graceEntry != null && (now - graceEntry.rotatedAtMs) in 0L..OAUTH_REFRESH_GRACE_MS) {
+                return@synchronized SecurityResult.success(graceEntry.tokenPair)
+            }
+            refreshRotationGrace.remove(tokenHash)
             revokeFamilyLocked(rec.familyId)
             persistStateLocked()
             return@synchronized SecurityResult.failure(
@@ -589,20 +634,18 @@ class SecurityStore(
             )
         }
 
-        if (!clientId.isNullOrBlank() && rec.clientId != clientId) {
-            return@synchronized SecurityResult.failure(
-                errorCode = "invalid_grant",
-                errorDescription = "client_id mismatch",
-                httpStatus = 400,
-            )
-        }
-
         rec.used = true
         val pair = issueTokenPairLocked(
             clientId = rec.clientId,
             scope = rec.scope,
             familyId = rec.familyId,
             now = now,
+        )
+        refreshRotationGrace[tokenHash] = RotatedRefreshEntry(
+            tokenPair = pair,
+            clientId = rec.clientId,
+            familyId = rec.familyId,
+            rotatedAtMs = now,
         )
         persistStateLocked()
         SecurityResult.success(pair)
@@ -658,6 +701,7 @@ class SecurityStore(
         refreshTokens.values.filter { it.familyId == familyId }.forEach {
             it.revoked = true
         }
+        refreshRotationGrace.entries.removeAll { it.value.familyId == familyId }
     }
 
     private fun pruneExpiredLocked(now: Long) {
@@ -669,6 +713,7 @@ class SecurityStore(
             hotAccessTokens.remove(hash)
         }
         refreshTokens.entries.removeAll { !it.value.used && !it.value.revoked && now > it.value.expiresAtMs }
+        refreshRotationGrace.entries.removeAll { (now - it.value.rotatedAtMs) > OAUTH_REFRESH_GRACE_MS }
     }
 
     private fun refreshBearerCacheLocked() {
@@ -852,9 +897,12 @@ class SecurityStore(
         private const val DCR_MAX_PER_MIN = 5
         private const val DCR_WINDOW_MS = 60_000L
 
+        private const val MAX_RATE_LIMIT_ENTRIES = 1024
         private const val IP_LOCKOUT_MAX_FAILURES = 5
         private const val IP_LOCKOUT_WINDOW_MS = 15 * 60_000L
         private const val IP_LOCKOUT_DURATION_MS = 15 * 60_000L
+
+        private const val OAUTH_REFRESH_GRACE_MS = 10_000L
 
         private const val PAIRING_TTL_MS = 5 * 60_000L
         private const val AUTH_CODE_TTL_MS = 2 * 60_000L
