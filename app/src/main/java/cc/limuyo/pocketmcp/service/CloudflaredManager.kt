@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicReference
  * Manages the bundled ARM64 cloudflared binary packaged as libcloudflared.so
  * inside nativeLibraryDir (bypassing Android 10+ noexec restrictions via extractNativeLibs="true").
  * Runs 4-HA HTTP/2 connections with fast exponential backoff, network-switch rapid reconnect,
- * and clean graceful shutdown.
+ * explicit DNS resolvers (Android lacks /etc/resolv.conf), and clean graceful shutdown.
  */
 class CloudflaredManager(
     private val context: Context,
@@ -147,6 +147,9 @@ class CloudflaredManager(
                     "--ha-connections", TARGET_HA_CONNECTIONS.toString(),
                     "--grace-period", "5s",
                     "run",
+                    "--dns-resolver-addrs", "1.1.1.1:53",
+                    "--dns-resolver-addrs", "1.0.0.1:53",
+                    "--dns-resolver-addrs", "8.8.8.8:53",
                     "--token", token,
                 )
 
