@@ -4,6 +4,11 @@ import android.content.Context
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.security.KeyStore
+import java.security.cert.X509Certificate
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -14,8 +19,14 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Manages the bundled ARM64 cloudflared binary packaged as libcloudflared.so
  * inside nativeLibraryDir (bypassing Android 10+ noexec restrictions via extractNativeLibs="true").
- * Runs 4-HA HTTP/2 connections with fast exponential backoff, network-switch rapid reconnect,
- * explicit DNS resolvers (Android lacks /etc/resolv.conf), and clean graceful shutdown.
+ *
+ * Android-specific hardening:
+ * 1. Resolves live Cloudflare edge IPv4 addresses via Android's native DNS (filtering Fake-IP
+ *    198.18.0.0/15) with official edge fallbacks, passing --edge <ip>:7844 before `run` so Go's
+ *    pure-Go resolver never fails trying to query [::1]:53 for SRV records (Android lacks
+ *    /etc/resolv.conf).
+ * 2. Exports Android's trusted AndroidCAStore certificates to filesDir/android-cacerts.pem and
+ *    passes SSL_CERT_FILE so the Linux Go binary never fails with x509 unknown authority.
  */
 class CloudflaredManager(
     private val context: Context,
@@ -24,18 +35,47 @@ class CloudflaredManager(
 ) {
     companion object {
         private const val BINARY_NAME = "libcloudflared.so"
+        private const val CA_BUNDLE_NAME = "android-cacerts.pem"
         const val TARGET_HA_CONNECTIONS = 4
         private val BACKOFF_STEPS_MS = longArrayOf(1_000L, 2_000L, 4_000L, 10_000L)
         private const val FAST_RECONNECT_DEBOUNCE_MS = 1_500L
         private const val GRACEFUL_SHUTDOWN_WAIT_MS = 2_000L
+        private const val EDGE_PORT = 7844
         private val CONN_INDEX_REGEX = Regex("""connIndex=(\d+)""")
         private val TOKEN_EXTRACT_REGEX = Regex("""eyJ[A-Za-z0-9_-]{20,}=*""")
+
+        // Official Cloudflare Tunnel edge IPv4 range (198.41.192.0/19) fallback addresses
+        private val FALLBACK_EDGE_ADDRS = listOf(
+            "198.41.192.47:$EDGE_PORT",
+            "198.41.200.43:$EDGE_PORT",
+            "198.41.192.7:$EDGE_PORT",
+            "198.41.200.13:$EDGE_PORT",
+            "198.41.192.227:$EDGE_PORT",
+            "198.41.200.193:$EDGE_PORT",
+        )
 
         internal fun normalizeToken(raw: String): String {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return ""
             val match = TOKEN_EXTRACT_REGEX.find(trimmed)
             return match?.value ?: trimmed.replace(Regex("""\s+"""), "")
+        }
+
+        internal fun isUsablePublicEdgeIpv4(addr: InetAddress): Boolean {
+            if (addr !is Inet4Address) return false
+            if (addr.isAnyLocalAddress || addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress || addr.isSiteLocalAddress || addr.isMulticastAddress
+            ) {
+                return false
+            }
+            val b = addr.address
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            // Exclude RFC 2544 benchmark / Clash-Surge Fake-IP range 198.18.0.0/15
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return false
+            // Exclude CGNAT 100.64.0.0/10
+            if (b0 == 100 && b1 in 64..127) return false
+            return true
         }
     }
 
@@ -124,8 +164,72 @@ class CloudflaredManager(
         updateStatus(false, 0)
     }
 
+    private fun resolveEdgeAddrs(): List<String> {
+        val resolved = LinkedHashSet<String>()
+        val hosts = listOf("region1.v2.argotunnel.com", "region2.v2.argotunnel.com")
+        for (host in hosts) {
+            try {
+                val addrs = InetAddress.getAllByName(host)
+                var pickedForHost = 0
+                for (a in addrs) {
+                    if (isUsablePublicEdgeIpv4(a)) {
+                        val hostIp = a.hostAddress ?: continue
+                        if (resolved.add("$hostIp:$EDGE_PORT")) {
+                            pickedForHost++
+                            if (pickedForHost >= 2) break
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Fall back to official Cloudflare Tunnel edge IPv4 pool below
+            }
+        }
+        for (fallback in FALLBACK_EDGE_ADDRS) {
+            if (resolved.size >= TARGET_HA_CONNECTIONS) break
+            resolved.add(fallback)
+        }
+        return resolved.take(TARGET_HA_CONNECTIONS)
+    }
+
+    private fun ensureAndroidCaBundle(): File? {
+        val outFile = File(context.filesDir, CA_BUNDLE_NAME)
+        if (outFile.isFile && outFile.length() > 16_384L) {
+            return outFile
+        }
+        return try {
+            val ks = KeyStore.getInstance("AndroidCAStore")
+            ks.load(null)
+            val encoder = Base64.getMimeEncoder(64, "\n".toByteArray(Charsets.US_ASCII))
+            val sb = StringBuilder(262_144)
+            var count = 0
+            val aliases = ks.aliases()
+            while (aliases.hasMoreElements()) {
+                val alias = aliases.nextElement()
+                val cert = ks.getCertificate(alias) as? X509Certificate ?: continue
+                sb.append("-----BEGIN CERTIFICATE-----\n")
+                sb.append(encoder.encodeToString(cert.encoded))
+                sb.append("\n-----END CERTIFICATE-----\n")
+                count++
+            }
+            if (count > 0) {
+                val tmp = File(context.filesDir, "$CA_BUNDLE_NAME.tmp")
+                tmp.writeText(sb.toString(), Charsets.US_ASCII)
+                if (!tmp.renameTo(outFile)) {
+                    outFile.writeText(sb.toString(), Charsets.US_ASCII)
+                    tmp.delete()
+                }
+                outFile
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun superviseLoop(binary: File, token: String) {
         var backoffIdx = 0
+        val caBundle = ensureAndroidCaBundle()
 
         while (running.get()) {
             fastReconnectRequested.set(false)
@@ -136,26 +240,39 @@ class CloudflaredManager(
             var establishedInThisRun = false
 
             try {
-                onLog("[Tunnel] 启动 4-HA HTTP/2 边缘隧道...")
-                val cmd = listOf(
-                    binary.absolutePath,
-                    "tunnel",
-                    "--no-autoupdate",
-                    "--loglevel", "info",
-                    "--protocol", "http2",
-                    "--edge-ip-version", "4",
-                    "--ha-connections", TARGET_HA_CONNECTIONS.toString(),
-                    "--grace-period", "5s",
-                    "run",
-                    "--dns-resolver-addrs", "1.1.1.1:53",
-                    "--dns-resolver-addrs", "1.0.0.1:53",
-                    "--dns-resolver-addrs", "8.8.8.8:53",
-                    "--token", token,
-                )
+                val edgeAddrs = resolveEdgeAddrs()
+                onLog("[Tunnel] 启动 4-HA HTTP/2 边缘隧道 (节点: ${edgeAddrs.firstOrNull().orEmpty()} 等 ${edgeAddrs.size} 个)...")
+                val cmd = ArrayList<String>(24).apply {
+                    add(binary.absolutePath)
+                    add("tunnel")
+                    add("--no-autoupdate")
+                    add("--loglevel")
+                    add("info")
+                    add("--protocol")
+                    add("http2")
+                    add("--edge-ip-version")
+                    add("4")
+                    add("--ha-connections")
+                    add(TARGET_HA_CONNECTIONS.toString())
+                    add("--grace-period")
+                    add("5s")
+                    for (edge in edgeAddrs) {
+                        add("--edge")
+                        add(edge)
+                    }
+                    add("run")
+                    add("--token")
+                    add(token)
+                }
 
                 val pb = ProcessBuilder(cmd)
                 pb.redirectErrorStream(true)
                 pb.directory(context.filesDir)
+                if (caBundle != null && caBundle.isFile) {
+                    pb.environment()["SSL_CERT_FILE"] = caBundle.absolutePath
+                } else {
+                    pb.environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
+                }
                 process = pb.start()
                 currentProcess.set(process)
 
