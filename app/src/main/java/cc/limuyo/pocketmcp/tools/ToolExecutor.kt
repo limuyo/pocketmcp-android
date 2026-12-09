@@ -174,6 +174,7 @@ class ToolExecutor(
                         "required" to listOf("query"),
                     ),
                 ),
+                "path" to prop("string", "Optional default base directory for all queries"),
                 "max_total_chars" to prop("integer", "Shared character budget across all results (default 60000)"),
             ),
             required = listOf("queries"),
@@ -822,8 +823,16 @@ class ToolExecutor(
         require(rawArr.length() in 1..MAX_BATCH_SEARCH_QUERIES) {
             "queries must contain between 1 and $MAX_BATCH_SEARCH_QUERIES items"
         }
-        val maxTotalChars = argInt(args, "max_total_chars", DEFAULT_BATCH_SEARCH_MAX_CHARS)
-            .coerceIn(1024, 262_144)
+        val defaultPath = argString(args, "path", "")
+        if (defaultPath.isNotEmpty()) {
+            resolvePath(defaultPath, tier)
+        }
+        val rawBudget = if (args.has("max_total_chars")) {
+            argInt(args, "max_total_chars", DEFAULT_BATCH_SEARCH_MAX_CHARS)
+        } else {
+            argInt(args, "max_chars", DEFAULT_BATCH_SEARCH_MAX_CHARS)
+        }
+        val maxTotalChars = rawBudget.coerceIn(256, 262_144)
 
         val specs = ArrayList<BatchSearchSpec>(rawArr.length())
         for (i in 0 until rawArr.length()) {
@@ -831,10 +840,12 @@ class ToolExecutor(
                 is JSONObject -> {
                     val q = argString(item, "query", "").trim()
                     require(q.isNotEmpty()) { "queries[$i].query is required" }
+                    val itemPath = argString(item, "path", defaultPath)
+                    resolvePath(itemPath, tier)
                     specs.add(
                         BatchSearchSpec(
                             query = q,
-                            path = argString(item, "path", ""),
+                            path = itemPath,
                             maxResults = argInt(item, "max_results", 30).coerceIn(1, 200),
                             caseSensitive = argBoolean(item, "case_sensitive", false),
                             searchContent = argBoolean(item, "search_content", true),
@@ -844,10 +855,11 @@ class ToolExecutor(
                 is String -> {
                     val q = item.trim()
                     require(q.isNotEmpty()) { "queries[$i] must not be blank" }
+                    resolvePath(defaultPath, tier)
                     specs.add(
                         BatchSearchSpec(
                             query = q,
-                            path = "",
+                            path = defaultPath,
                             maxResults = 30,
                             caseSensitive = false,
                             searchContent = true,
